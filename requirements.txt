@@ -1,0 +1,12 @@
+langchain
+langchain-groq
+langgraph
+langchain-community
+dotenv
+deepagents
+PyGithub
+pyjwt[crypto]              # GitHub App auth used by langchain's GitHubAPIWrapper
+chromadb
+textual
+tiktoken                   # optional: exact token counting for the Repo Map budget
+pytest
