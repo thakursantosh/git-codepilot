@@ -22,6 +22,7 @@ class Config:
     test_command: str = "python -m pytest -x -q"
     data_dir: Path = Path(".codepilot")         # caches, chroma db, session logs, task workspaces
     use_mock_github: bool = False
+    use_mock_llm: bool = False                  # scripted fake model: tests the plumbing with zero tokens
     summarization: bool = True                  # deepagents auto-summarisation (on by default)
 
     @classmethod
@@ -40,6 +41,7 @@ class Config:
             test_command=e("CODEPILOT_TEST_COMMAND", "python -m pytest -x -q"),
             data_dir=Path(e("CODEPILOT_DATA_DIR", ".codepilot")).expanduser().resolve(),
             use_mock_github=e("CODEPILOT_MOCK_GITHUB", "0") == "1",
+            use_mock_llm=e("CODEPILOT_MOCK_LLM", "0") == "1",
         )
 
     @property

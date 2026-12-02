@@ -86,6 +86,11 @@ class Orchestrator:
         self.ui.log("Orchestrator", f"Session {self.episodic.session_id} started. "
                                     f"Last 3 sessions failed issues (will not retry): {sorted(self.failed_recent) or 'none'}")
         self.ui.log("Orchestrator", f"Auto-summarisation of old turns: {'ON (deepagents default)' if self.cfg.summarization else 'OFF'}")
+        if self.cfg.use_mock_llm:
+            self.ui.log("Orchestrator", "MOCK LLM: agents follow a fixed script and commit a canned marker file "
+                                        "(no tokens used)."
+                        + ("" if self.cfg.use_mock_github else " ⚠ Real GitHub is ON: this creates a real branch, "
+                           "commit and PR. Add --mock-github to stay offline."))
         self._runners = [asyncio.create_task(self._poller()), asyncio.create_task(self._worker())]
         await asyncio.gather(*self._runners, return_exceptions=True)
 
@@ -181,11 +186,12 @@ class Orchestrator:
 
     # ------------------------------------------------------------------ one task
     def _get_model(self):
+        if self._model is None and self.cfg.use_mock_llm:
+            from .mock_llm import MockToolCallingModel
+            self._model = MockToolCallingModel()
         if self._model is None:
             from langchain.chat_models import init_chat_model
-            #from langchain_groq import ChatGroq
-            self._model = init_chat_model(self.cfg.model)
-            #self._model = ChatGroq(model=os.environ.get("GROQ_MODEL"), api_key=os.environ.get("GROQ_API_KEY"))
+            self._model = init_chat_model(self.cfg.model, max_retries=10)
         return self._model
 
     async def classify(self, task: Task) -> TaskType:

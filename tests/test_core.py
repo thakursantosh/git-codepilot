@@ -178,3 +178,24 @@ def test_semantic_memory_and_pending(tmp_path):
     pl.add({"pr_number": 1}); pl.add({"pr_number": 2})
     assert [x["pr_number"] for x in pl.pop_where(lambda n: n == 2)] == [2]
     assert [x["pr_number"] for x in pl.pop_where(lambda n: True)] == [1]
+
+
+def test_prepare_sandbox_copies_imported_modules(tmp_path):
+    from src.codepilot.sandbox import prepare_sandbox
+    repo, sb = tmp_path / "repo", tmp_path / "sandbox"
+    files = {
+        "src/pkg/__init__.py": "",
+        "src/pkg/core.py": "import json\nfrom .util import helper\n",        # relative import
+        "src/pkg/util.py": "from . import deep\n",                            # `from . import submodule`
+        "src/pkg/deep.py": "X = 1\n",
+        "src/pkg/unused.py": "Y = 2\n",
+        "tests/test_core.py": "from src.pkg import core\nfrom src.pkg.extra import Z\n",   # absolute imports
+        "src/pkg/extra.py": "Z = 3\n",
+    }
+    for rel, text in files.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+    copied = set(prepare_sandbox(repo, sb, ["src/pkg/core.py"]))
+    assert {"src/pkg/core.py", "src/pkg/util.py", "src/pkg/deep.py", "src/pkg/extra.py",
+            "tests/test_core.py", "src/pkg/__init__.py"} <= copied
+    assert "src/pkg/unused.py" not in copied                 # still a subset, not the full repo

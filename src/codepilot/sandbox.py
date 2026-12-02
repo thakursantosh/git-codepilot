@@ -5,12 +5,13 @@ deepagents differs, this is the only place to adapt.
 """
 from __future__ import annotations
 
+import ast
 import difflib
 import os
 import shutil
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable
 
 from deepagents.backends import CompositeBackend, LocalShellBackend
@@ -19,6 +20,7 @@ from deepagents.backends.protocol import EditResult, ExecuteResponse, WriteResul
 from .guardrails import Guardrails, is_secret_path
 
 MAX_OUTPUT = 30_000
+WINDOWS_SYSTEM_ENV = ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP")
 SKIP_PARTS = {"__pycache__", ".pytest_cache", ".git", "node_modules", ".mypy_cache"}
 
 
@@ -85,6 +87,9 @@ class GuardedBackend(LocalShellBackend):
         self.sandbox_dir.mkdir(parents=True, exist_ok=True)
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.sandbox_dir),
                "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8", "PYTHONPATH": str(self.sandbox_dir)}
+        # Windows needs these system variables: without SYSTEMROOT, Winsock fails to load (WinError 10106), which
+        # breaks `import asyncio` and therefore pytest plugins such as anyio. They carry no user secrets.
+        env.update({k: os.environ[k] for k in WINDOWS_SYSTEM_ENV if k in os.environ})
         try:
             p = subprocess.run(self.guard.rewrite_virtual(command), shell=True, cwd=self.sandbox_dir, env=env,
                                capture_output=True, text=True, timeout=timeout or self.exec_timeout)
@@ -110,24 +115,75 @@ CONFIG_FILES = ("pyproject.toml", "setup.cfg", "setup.py", "pytest.ini", "tox.in
 MAX_SANDBOX_BYTES = 2_000_000
 
 
+def _with_package_markers(rel: str) -> list[str]:
+    out, parent = [rel], Path(rel).parent
+    while str(parent) not in (".", ""):
+        out.append((parent / "__init__.py").as_posix())
+        parent = parent.parent
+    return out
+
+
+def _module_files(repo: Path, module: str) -> list[str]:
+    """Repo files that a dotted module name can resolve to (flat layout or src/ layout)."""
+    base = module.replace(".", "/")
+    return [c for root in ("", "src/") for c in (f"{root}{base}.py", f"{root}{base}/__init__.py") if (repo / c).is_file()]
+
+
+def _local_imports(repo: Path, rel: str) -> set[str]:
+    """In-repo .py files imported by `rel` (absolute and relative imports; third-party modules are ignored)."""
+    try:
+        tree = ast.parse((repo / rel).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return set()
+    pkg = PurePosixPath(rel).parent.parts
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            mods = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                if node.level - 1 > len(pkg):
+                    continue
+                parts = pkg[:len(pkg) - (node.level - 1)] + (tuple(node.module.split(".")) if node.module else ())
+                base = ".".join(parts)
+            else:
+                base = node.module or ""
+            # `from pkg import name` may import a submodule pkg/name.py, so try both
+            mods = [base] + [f"{base}.{a.name}" if base else a.name for a in node.names if a.name != "*"]
+        else:
+            continue
+        for m in mods:
+            if m:
+                found.update(_module_files(repo, m))
+    return found
+
+
 def prepare_sandbox(repo: Path, sandbox: Path, files: list[str]) -> list[str]:
-    """Copy ONLY the relevant subset (+ configs, package markers, matching tests) — never the full repo."""
+    """Copy ONLY the relevant subset (+ configs, package markers, matching tests, and the in-repo modules they
+    import, transitively, so the tests can actually be collected) — never the full repo."""
     want: list[str] = []
     for f in files:
         f = f.lstrip("/")
         if f.startswith("repo/"):
             f = f[5:]
-        want.append(f)
-        parent = Path(f).parent
-        while str(parent) not in (".", ""):
-            want.append((parent / "__init__.py").as_posix())
-            parent = parent.parent
+        want += _with_package_markers(f)
     want += [c for c in CONFIG_FILES]
     stems = {Path(f).stem for f in files}
     for p in repo.rglob("*"):
         if p.is_file() and not (set(p.relative_to(repo).parts) & (SKIP_PARTS | {".codepilot", ".venv", "venv"})):
             if p.stem in {f"test_{s}" for s in stems} | {f"{s}_test" for s in stems} | {f"{s}.test" for s in stems}:
                 want.append(p.relative_to(repo).as_posix())
+    # Import closure: a copied file (often a test) that imports a module left out of the subset would fail with
+    # ImportError before any test runs.
+    seen = set(want)
+    queue = [w for w in seen if w.endswith(".py")]
+    while queue:
+        for dep in _local_imports(repo, queue.pop()):
+            for rel in _with_package_markers(dep):
+                if rel not in seen:
+                    seen.add(rel)
+                    want.append(rel)
+                    queue.append(rel)
     copied, total = [], 0
     sandbox.mkdir(parents=True, exist_ok=True)
     for rel in dict.fromkeys(want):
