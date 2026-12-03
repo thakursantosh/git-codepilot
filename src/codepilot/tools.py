@@ -238,7 +238,7 @@ def pr_tools(ctx: TaskContext) -> list:
         t = ctx.task
         name = f"codepilot/issue-{t.issue_number}-{kebab(t.title)}" if t.issue_number is not None \
             else f"codepilot/task-{t.id}-{kebab(t.title)}"
-        ctx.gateway.create_branch(name)
+        name = ctx.gateway.create_branch(name) or name     # may come back as name_v1 if it already existed
         t.branch = name
         return f"Created branch {name}"
 

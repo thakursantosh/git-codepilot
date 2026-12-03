@@ -51,10 +51,14 @@ class LangChainGitHub:
                         "labels": [l.name for l in i.labels], "reporter": i.user.login if i.user else None})
         return out
 
-    def create_branch(self, name: str) -> None:
-        res = self.wrapper.create_branch(name)
-        if "unable" in str(res).lower() or "error" in str(res).lower():
-            raise GitHubError(str(res))
+    def create_branch(self, name: str) -> str:
+        """Create the branch; returns the name actually created (LangChain appends _v1, _v2... if it exists)."""
+        res = str(self.wrapper.create_branch(name))
+        # Match the success message itself: the branch name (from the issue title) may contain words like "error".
+        m = re.match(r"Branch '(.+)' created successfully", res)
+        if not m:
+            raise GitHubError(res)
+        return m.group(1)
 
     def commit_files(self, branch: str, files: dict[str, Optional[str]], message: str) -> str:
         from github import InputGitTreeElement
@@ -115,7 +119,7 @@ class MockGitHub:
         return list(self.issues)
 
     def create_branch(self, name):
-        pass
+        return name
 
     def commit_files(self, branch, files, message):
         return "mocksha"
