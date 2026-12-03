@@ -24,6 +24,8 @@ class Config:
     use_mock_github: bool = False
     use_mock_llm: bool = False                  # scripted fake model: tests the plumbing with zero tokens
     summarization: bool = True                  # deepagents auto-summarisation (on by default)
+    use_explorer_agent: bool = False            # True: LLM repo-explorer subagent; False: orchestrator runs the
+                                                # (deterministic) Repo Map + retrieval itself, saving LLM calls
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -42,6 +44,7 @@ class Config:
             data_dir=Path(e("CODEPILOT_DATA_DIR", ".codepilot")).expanduser().resolve(),
             use_mock_github=e("CODEPILOT_MOCK_GITHUB", "0") == "1",
             use_mock_llm=e("CODEPILOT_MOCK_LLM", "0") == "1",
+            use_explorer_agent=e("CODEPILOT_USE_EXPLORER_AGENT", "0") == "1",
         )
 
     @property

@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import time
+import traceback
 from typing import Any, Optional, Protocol
 
 from . import prompts
@@ -15,13 +16,16 @@ from .github_client import make_gateway
 from .memory import EpisodicMemory, PendingLessons, SemanticMemory
 from .models import TERMINAL, Task, TaskState, TaskType, WorkingMemory
 from langchain.agents.middleware import TodoListMiddleware
+from .resilience import ToolCallValidationRetryMiddleware
 from .skills import SkillRegistry
-from .tools import (TaskContext, coder_tools, explorer_tools, orchestrator_tools, pr_tools, test_tools)
+from .tasklog import TaskLog
+from .tools import (TaskContext, build_repo_map_for_task, coder_tools, explorer_tools, find_relevant_files_for_task,
+                    orchestrator_tools, pr_tools, test_tools)
 
 MAX_NUDGES = 3
 NUDGE = ("You stopped before the task is finished (current state: {state}). Do not ask questions or summarise. "
          "Continue the procedure now by calling tools: write_todos if not done, then delegate with the `task` tool in "
-         "order: repo-explorer -> coder -> pr-agent. The task is only complete after pr-agent opens the pull request. "
+         "order: {order}. The task is only complete after pr-agent opens the pull request. "
          "If it cannot be completed, call fail_task(reason).")
 
 AGENT_NAMES = {"repo-explorer": "Repo Explorer", "coder": "Coder", "test-agent": "Test Agent", "pr-agent": "PR Agent"}
@@ -36,6 +40,21 @@ class UI(Protocol):
 
 class SkipRequested(Exception):
     pass
+
+
+class _TeeUI:
+    """Forwards everything to the real UI; log lines are also written to the current task's log file."""
+
+    def __init__(self, ui: UI):
+        self._ui, self.task_log = ui, None
+
+    def log(self, source: str, text: str) -> None:
+        if self.task_log:
+            self.task_log.write(source, text)
+        self._ui.log(source, text)
+
+    def __getattr__(self, name):
+        return getattr(self._ui, name)
 
 
 def heuristic_type(title: str, body: str, labels: list[str]) -> TaskType:
@@ -62,7 +81,7 @@ def _text(content: Any) -> str:
 
 class Orchestrator:
     def __init__(self, cfg: Config, ui: UI, gateway=None):
-        self.cfg, self.ui = cfg, ui
+        self.cfg, self.ui = cfg, _TeeUI(ui)
         self.gateway = gateway or make_gateway(cfg)
         self.skills = SkillRegistry()
         self.episodic = EpisodicMemory(cfg.data_dir, cfg.repo_slug)
@@ -195,16 +214,19 @@ class Orchestrator:
         return self._model
 
     async def classify(self, task: Task) -> TaskType:
-        prompt = ("Classify this software task as exactly one of: bug_fix, feature_addition, dependency_update, "
-                  "documentation, config_change. Reply with the label only.\n\n"
-                  f"Title: {task.title}\nLabels: {task.labels}\nBody: {task.body[:1500]}")
-        try:
-            out = _text((await self._get_model().ainvoke(prompt)).content).strip().lower()
-            for t in TaskType:
-                if t.value in out:
-                    return t
-        except Exception as e:
-            self.ui.log("Orchestrator", f"LLM classification unavailable ({type(e).__name__}); using heuristic")
+        # I have commented out the following code in order to save tokens.
+        # The heuristic is good enough for now, and the LLM classification is not critical.
+        
+        # prompt = ("Classify this software task as exactly one of: bug_fix, feature_addition, dependency_update, "
+        #           "documentation, config_change. Reply with the label only.\n\n"
+        #           f"Title: {task.title}\nLabels: {task.labels}\nBody: {task.body[:1500]}")
+        # try:
+        #     out = _text((await self._get_model().ainvoke(prompt)).content).strip().lower()
+        #     for t in TaskType:
+        #         if t.value in out:
+        #             return t
+        # except Exception as e:
+        #     self.ui.log("Orchestrator", f"LLM classification unavailable ({type(e).__name__}); using heuristic")
         return heuristic_type(task.title, task.body, task.labels)
 
     async def _process(self, task: Task) -> None:
@@ -219,6 +241,13 @@ class Orchestrator:
         wm = WorkingMemory(issue={"number": task.issue_number, "title": task.title, "body": task.body,
                                   "labels": task.labels, "reporter": task.reporter, "url": task.url})
         workspace = self.cfg.data_dir / "work" / task.id
+        tlog = TaskLog(self.cfg.data_dir / "logs", task.id, {
+            "task": f"{task.label}: {task.title}", "task_id": task.id, "source": task.source,
+            "issue_url": task.url or "-", "model": "mock-llm" if self.cfg.use_mock_llm else self.cfg.model,
+            "repo": self.cfg.repo_path, "explorer_agent": self.cfg.use_explorer_agent,
+            "started": time.strftime("%Y-%m-%d %H:%M:%S"), "body": task.body[:3000]})
+        self.ui.task_log = tlog
+        self.ui.log("Orchestrator", f"{task.label} log file: {tlog.path}")
         ctx = TaskContext(self.cfg, task, wm, workspace, self.gateway,
                           emit=lambda s, t: self.ui.log(s, t), notify=self.ui.update_task)
         try:
@@ -237,12 +266,27 @@ class Orchestrator:
             self.ui.log("Orchestrator", f"{task.label} TRIAGED as {task.task_type.value} → skill {skill.name}; "
                                         f"retrieval={wm.retrieval_strategy}; {len(wm.lessons)} similar lessons")
 
+            if self.cfg.use_explorer_agent:
+                explore_note = "Exploration: delegate to repo-explorer first.\n"
+            else:
+                # Deterministic exploration (no LLM): cached Repo Map + keyword/ChromaDB retrieval.
+                m = await asyncio.to_thread(build_repo_map_for_task, ctx)
+                res = await asyncio.to_thread(find_relevant_files_for_task, ctx)
+                self.ui.log("Orchestrator", f"Repo Map {m.tokens} tokens ({m.source}); "
+                                            f"{len(res)} relevant files ({wm.retrieval_strategy}) — explorer agent skipped")
+                explore_note = ("Exploration done: /repo_map.md and /working/relevant_files.json are ready. "
+                                + ("" if res else "No existing files matched; if the task creates something new, "
+                                                  "the coder should pick a location following /repo_map.md. ")
+                                + "Start with the coder.\n")
+
             agent = self._build_agent(ctx, skill, create_deep_agent, MemorySaver())
             brief = (f"New task for you ({task.label}: {task.title}).\n"
                      f"Type: {task.task_type.value}. Skill (already loaded into the coder): {skill.name}.\n"
                      f"Retrieval strategy chosen: {wm.retrieval_strategy}. Max retries: {self.cfg.max_retries}.\n"
+                     + explore_note +
                      f"Working memory: /working/memory.json. Issue text:\n---\n{task.body[:3000] or task.title}\n---\n"
                      f"Begin: get_working_memory, write_todos, then delegate.")
+            self._detail("Orchestrator", "brief", brief)
             await self._drive(agent, ctx, {"messages": [{"role": "user", "content": brief}]}, task.id)
         except SkipRequested:
             ctx.fail("skipped by user")
@@ -250,34 +294,51 @@ class Orchestrator:
             ctx.fail("cancelled (shutdown)")
             raise
         except Exception as e:
+            tlog.write("Traceback", traceback.format_exc())
             ctx.fail(f"{type(e).__name__}: {e}")
         finally:
-            await self._finish(ctx)
+            try:
+                await self._finish(ctx)
+            finally:
+                tlog.write("Orchestrator", f"final state={task.state.value} error={task.error or '-'} "
+                                             f"files={task.files_modified} pr={task.pr_url or '-'}")
+                self.ui.task_log = None
+                tlog.close()
 
     def _build_agent(self, ctx: TaskContext, skill, create_deep_agent, checkpointer):
         model = self._get_model()
-        explorer = create_deep_agent(model=model, tools=explorer_tools(ctx), system_prompt=prompts.EXPLORER,
-                                     backend=ctx.backend("explorer"), name="repo-explorer")
+
+        def retry_mw(agent: str):   # recover from provider-rejected (malformed) tool calls instead of failing
+            return ToolCallValidationRetryMiddleware(ctx.emit, agent)
+
         tester = create_deep_agent(model=model, tools=test_tools(ctx), system_prompt=prompts.TESTER,
-                                   backend=ctx.backend("tester"), name="test-agent")
+                                   backend=ctx.backend("tester"), name="test-agent",
+                                   middleware=[retry_mw("Test Agent")])
         lessons = "\n".join(f"- Past issue: {l['issue'][:150]} | files: {l['files']} | approach that worked: {l['approach'][:300]}"
                             for l in ctx.wm.lessons) or "- (none yet)"
         coder_prompt = prompts.CODER + skill.to_prompt() + "\n\n## Lessons from similar past tasks\n" + lessons
         coder = create_deep_agent(
             model=model, tools=coder_tools(ctx), system_prompt=coder_prompt, backend=ctx.backend("coder"), name="coder",
-            middleware=[TodoListMiddleware()],
+            middleware=[TodoListMiddleware(), retry_mw("Coder")],
             subagents=[{"name": "test-agent", "description": "Writes tests, runs the suite in the sandbox, reports failures.",
                         "runnable": tester}])
         pr = create_deep_agent(model=model, tools=pr_tools(ctx), system_prompt=prompts.PR,
-                               backend=ctx.backend("pr"), name="pr-agent")
+                               backend=ctx.backend("pr"), name="pr-agent", middleware=[retry_mw("PR Agent")])
         subs = [
-            {"name": "repo-explorer", "description": "Maps the repo and finds relevant files for a task.", "runnable": explorer},
             {"name": "coder", "description": "Implements the change in the sandbox, verifies with the test-agent.", "runnable": coder},
             {"name": "pr-agent", "description": "Creates branch, commit and pull request once tests pass.", "runnable": pr},
         ]
-        return create_deep_agent(model=model, tools=orchestrator_tools(ctx), system_prompt=prompts.ORCHESTRATOR,
+        system_prompt = prompts.ORCHESTRATOR_NO_EXPLORER
+        if self.cfg.use_explorer_agent:
+            explorer = create_deep_agent(model=model, tools=explorer_tools(ctx), system_prompt=prompts.EXPLORER,
+                                         backend=ctx.backend("explorer"), name="repo-explorer",
+                                         middleware=[retry_mw("Repo Explorer")])
+            subs.insert(0, {"name": "repo-explorer", "description": "Maps the repo and finds relevant files for a task.",
+                            "runnable": explorer})
+            system_prompt = prompts.ORCHESTRATOR
+        return create_deep_agent(model=model, tools=orchestrator_tools(ctx), system_prompt=system_prompt,
                                  subagents=subs, backend=ctx.backend("orchestrator"), checkpointer=checkpointer,
-                                 middleware=[TodoListMiddleware()],
+                                 middleware=[TodoListMiddleware(), retry_mw("Orchestrator")],
                                  store=self.episodic.store, name="orchestrator")
 
     # ------------------------------------------------------------------ streaming + HITL loop
@@ -307,7 +368,9 @@ class Orchestrator:
                 nudges += 1
                 self.ui.log("Orchestrator", f"Agent stopped at {ctx.task.state.value} without finishing; "
                                             f"nudging it to continue ({nudges}/{MAX_NUDGES})")
-                inp = {"messages": [{"role": "user", "content": NUDGE.format(state=ctx.task.state.value)}]}
+                order = ("repo-explorer -> coder -> pr-agent" if self.cfg.use_explorer_agent
+                         else "coder -> pr-agent")
+                inp = {"messages": [{"role": "user", "content": NUDGE.format(state=ctx.task.state.value, order=order)}]}
                 continue
             resumes = {}
             for iid, it in pending.items():
@@ -317,6 +380,10 @@ class Orchestrator:
                 resumes[iid] = await self.ui.request_approval(payload)
                 self.ui.log("HITL", "approved ✓" if resumes[iid].get("approved") else "rejected ✗")
             inp = Command(resume=next(iter(resumes.values())) if len(resumes) == 1 else resumes)
+
+    def _detail(self, source: str, label: str, text: str) -> None:
+        if self.ui.task_log:                      # file only: full content for post-mortems
+            self.ui.task_log.detail(source, label, text)
 
     def _log_chunk(self, ctx: TaskContext, chunk: dict, stack: list[str]) -> None:
         for _node, update in chunk.items():
@@ -330,8 +397,11 @@ class Orchestrator:
                     txt = _text(m.content).strip()
                     if txt:
                         self.ui.log(src, txt[:600])
+                        if len(txt) > 600:
+                            self._detail(src, "full message", txt)
                     for tc in getattr(m, "tool_calls", []) or []:
                         name, args = tc.get("name"), tc.get("args", {})
+                        self._detail(src, f"tool call {name}", json.dumps(args, default=str, indent=1))
                         if name == "task":
                             desc = str(args.get("description", ""))
                             if "```" in desc or len(desc) > 2500:
@@ -347,6 +417,7 @@ class Orchestrator:
                         else:
                             self.ui.log(src, f"→ {name}({json.dumps(args, default=str)[:140]})")
                 elif kind == "tool":
+                    self._detail(stack[-1], f"tool result {getattr(m, 'name', '')}", _text(m.content))
                     if getattr(m, "name", "") == "task":
                         if len(stack) > 1:
                             stack.pop()

@@ -19,6 +19,18 @@ CONTEXT-ENGINEERING RULES (hard)
 - Be terse. State transitions happen automatically when subagents use their tools.
 """
 
+# Used when Config.use_explorer_agent is False: repo exploration was already done deterministically before the
+# agent starts, so the repo-explorer step is dropped. (Marker phrase below is also used by mock_llm.py.)
+ORCHESTRATOR_NO_EXPLORER = ORCHESTRATOR.replace(
+    """2. Delegate with the `task` tool, strictly in this order:
+   a. subagent_type="repo-explorer": build the Repo Map and find relevant files.
+   b.""",
+    """Repo exploration is already done: /repo_map.md and /working/relevant_files.json exist (no repo-explorer step).
+2. Delegate with the `task` tool, strictly in this order:
+   a. (skip — exploration done)
+   b.""")
+assert ORCHESTRATOR_NO_EXPLORER != ORCHESTRATOR
+
 EXPLORER = """You are the Repo Explorer subagent. You map the repository and find the files relevant to the task.
 1. Call build_repo_map (writes /repo_map.md). Skim it with read_file.
 2. Call find_relevant_files. If results look wrong, refine with a more specific query (identifiers, error text) and call again.

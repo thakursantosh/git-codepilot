@@ -100,17 +100,39 @@ def orchestrator_tools(ctx: TaskContext) -> list:
     return [fail_task, get_working_memory, *ctx.gateway.toolkit_tools()]
 
 
-# ---------------------------------------------------------------- repo explorer
+# ---------------------------------------------------------------- repo exploration (deterministic, no LLM)
+# Used directly by the Orchestrator by default; wrapped as tools for the optional repo-explorer subagent
+# (Config.use_explorer_agent).
+def build_repo_map_for_task(ctx: TaskContext) -> rm.RepoMap:
+    """Load/refresh the cached Repo Map and write it to /repo_map.md in the task workspace."""
+    ctx.advance(TaskState.EXPLORING)
+    m = rm.load_or_build(ctx.cfg.repo_path, ctx.cfg.repo_map_budget, ctx.cfg.data_dir / "cache")
+    ctx.entries = m.entries
+    (ctx.workspace / "repo_map.md").write_text(m.text)
+    ctx.wm.repo_map_path, ctx.wm.repo_map_tokens = "/repo_map.md", m.tokens
+    ctx.sync_working_memory()
+    return m
+
+
+def find_relevant_files_for_task(ctx: TaskContext, query: str = "") -> list[tuple[str, float]]:
+    """Retrieve the top-K relevant files and save them to /working/relevant_files.json."""
+    if not ctx.entries:
+        ctx.entries = rm.load_or_build(ctx.cfg.repo_path, ctx.cfg.repo_map_budget, ctx.cfg.data_dir / "cache").entries
+    res, used = rm.find_relevant(ctx.entries, ctx.cfg.repo_path, ctx.cfg.data_dir,
+                                 query or ctx.query_text(), ctx.wm.retrieval_strategy, ctx.cfg.top_k)
+    ctx.wm.relevant_files = [p for p, _ in res]
+    ctx.wm.retrieval_strategy = used
+    ctx.write_working("relevant_files.json", json.dumps([{"path": p, "score": round(s, 3)} for p, s in res], indent=1))
+    ctx.sync_working_memory()
+    ctx.emit("RepoExplorer", f"Found {len(res)} relevant files ({used})")
+    return res
+
+
 def explorer_tools(ctx: TaskContext) -> list:
     @tool
     def build_repo_map() -> str:
         """Build (or load from cache) the token-budgeted Repo Map and store it at /repo_map.md in the shared filesystem."""
-        ctx.advance(TaskState.EXPLORING)
-        m = rm.load_or_build(ctx.cfg.repo_path, ctx.cfg.repo_map_budget, ctx.cfg.data_dir / "cache")
-        ctx.entries = m.entries
-        (ctx.workspace / "repo_map.md").write_text(m.text)
-        ctx.wm.repo_map_path, ctx.wm.repo_map_tokens = "/repo_map.md", m.tokens
-        ctx.sync_working_memory()
+        m = build_repo_map_for_task(ctx)
         return (f"Repo Map written to /repo_map.md ({len(m.entries)} files, {m.tokens}/{ctx.cfg.repo_map_budget} tokens, "
                 f"{m.detail}, {m.source}). Read it with read_file; real files live under /repo/.")
 
@@ -118,15 +140,8 @@ def explorer_tools(ctx: TaskContext) -> list:
     def find_relevant_files(query: str = "") -> str:
         """Return the top-K most relevant files for the task using the strategy chosen by the Orchestrator
         (keyword over summaries, or ChromaDB embeddings). Leave query empty to use the task text."""
-        if not ctx.entries:
-            ctx.entries = rm.load_or_build(ctx.cfg.repo_path, ctx.cfg.repo_map_budget, ctx.cfg.data_dir / "cache").entries
-        res, used = rm.find_relevant(ctx.entries, ctx.cfg.repo_path, ctx.cfg.data_dir,
-                                     query or ctx.query_text(), ctx.wm.retrieval_strategy, ctx.cfg.top_k)
-        ctx.wm.relevant_files = [p for p, _ in res]
-        ctx.wm.retrieval_strategy = used
-        ctx.write_working("relevant_files.json", json.dumps([{"path": p, "score": round(s, 3)} for p, s in res], indent=1))
-        ctx.sync_working_memory()
-        ctx.emit("RepoExplorer", f"Found {len(res)} relevant files ({used})")
+        res = find_relevant_files_for_task(ctx, query)
+        used = ctx.wm.retrieval_strategy
         if not res:
             return (f"strategy={used}\nNo existing files matched. If the task is to CREATE something new, that is fine: "
                     "pick a sensible location from /repo_map.md (mirror the existing package/test layout) and report it.")

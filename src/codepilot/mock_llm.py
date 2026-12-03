@@ -20,8 +20,10 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 MOCK_FILE = "/sandbox/CODEPILOT_MOCK_CHANGE.md"
 CLASSIFY_LABEL = "bug_fix"
 
-# system-prompt marker -> agent key (see prompts.py)
+# system-prompt marker -> agent key (see prompts.py). First match wins: the more specific
+# "no explorer" orchestrator marker must come before the generic orchestrator one.
 AGENT_MARKERS = {
+    "Repo exploration is already done": "orchestrator_direct",
     "You are the CodePilot Orchestrator": "orchestrator",
     "You are the Repo Explorer": "explorer",
     "You are the Coder": "coder",
@@ -67,6 +69,13 @@ SCRIPTS: dict[str, list[Step]] = {
         _fixed("get_working_memory"),
         _fixed("task", subagent_type="repo-explorer",
                description="Build the Repo Map and find the files relevant to the task in /working/memory.json."),
+        _fixed("task", subagent_type="coder",
+               description="Implement the change using /working/relevant_files.json and verify it with the test-agent."),
+        _fixed("read_file", file_path="/working/proposed_diff.txt"),
+        _orchestrator_gate,
+    ],
+    "orchestrator_direct": [            # Config.use_explorer_agent=False: exploration already done
+        _fixed("get_working_memory"),
         _fixed("task", subagent_type="coder",
                description="Implement the change using /working/relevant_files.json and verify it with the test-agent."),
         _fixed("read_file", file_path="/working/proposed_diff.txt"),

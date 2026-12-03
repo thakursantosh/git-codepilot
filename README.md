@@ -14,6 +14,7 @@ explores the codebase, implements a fix in a sandbox, runs tests, and opens a PR
    ▼
  Orchestrator deep agent  create_deep_agent(): write_todos + task()
    ├─ repo-explorer : build_repo_map, find_relevant_files (keyword | ChromaDB), read_file
+   │    (optional, CODEPILOT_USE_EXPLORER_AGENT=1; by default the Orchestrator does this itself, without the LLM)
    ├─ coder         : prepare_sandbox_copy, edit_file, execute (guarded), make_diff, request_human_approval
    │    └─ test-agent (spawned by coder): write_file, run_tests (+ result parser)
    └─ pr-agent      : create_branch, commit_changes, open_pull_request
