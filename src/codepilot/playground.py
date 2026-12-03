@@ -1,4 +1,4 @@
-"""Demo file for CodePilot. We will create issues in github to make updates in this file for demo purposes."""
+"""Demo file for CodePilot."""
 
 
 def testArithmetic(values):
