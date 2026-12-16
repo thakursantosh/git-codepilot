@@ -2,7 +2,9 @@
 
 
 def testArithmetic(values):
-    """Return the arithmetic average of values."""
+    """Return the arithmetic average of values (0.0 for an empty input)."""
+    if not values:
+        return 0.0
     return sum(values) / len(values)
 
 if __name__ == "__main__":
