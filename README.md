@@ -38,7 +38,8 @@ explores the codebase, implements a fix in a sandbox, runs tests, and opens a PR
 **Note: Please use \ in place of / on Windows machine.**
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
+python -m venv .venv 
+source .venv/bin/activate (This command is a little different on Windows as follows: .\.venv\Scripts\activate)
 pip install -r requirements.txt
 cp .env.example .env            # fill in model key + GitHub App credentials
 python -m pytest tests          # unit tests (no network/LLM needed)
