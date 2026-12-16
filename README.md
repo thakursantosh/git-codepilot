@@ -9,7 +9,7 @@ explores the codebase, implements a fix in a sandbox, runs tests, and opens a PR
 
 ## Setup instructions
 
-**Note: On Windows machine, Please use backslash (\) in place of front slash (/) **
+**Note: On Windows machine, Please use backslash (\) in place of front slash (/)**
 
 ```bash
 source .venv/bin/activate (This command is a little different on Windows as follows: .\.venv\Scripts\activate)
