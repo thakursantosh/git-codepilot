@@ -29,4 +29,4 @@ issue, `l` maximise logs, `q` quit, `a`/`r`/`v` approve / reject / inspect a pen
 ```
 
 ## Screen Recording
-[Demonstration Video](Demonstration Video.mp4)
+[Demonstration Video](DemonstrationVideo.mp4)
