@@ -12,6 +12,7 @@ explores the codebase, implements a fix in a sandbox, runs tests, and opens a PR
 **Note: On Windows machine, Please use backslash (\) in place of front slash (/)**
 
 ```bash
+python -m venv .venv
 source .venv/bin/activate (This command is a little different on Windows as follows: .\.venv\Scripts\activate)
 pip install -r requirements.txt
 cp .env.example .env            # fill in model key + GitHub App credentials
