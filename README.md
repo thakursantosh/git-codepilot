@@ -5,7 +5,7 @@ explores the codebase, implements a fix in a sandbox, runs tests, and opens a PR
 
 ## Architecture
 
-[Architecture diagram] (docs/architecture.png)
+[Architecture diagram](docs/architecture.png)
 
 ## Setup instructions
 
@@ -29,4 +29,4 @@ issue, `l` maximise logs, `q` quit, `a`/`r`/`v` approve / reject / inspect a pen
 ```
 
 ## Screen Recording
-[Demonstration Video] (Demonstration Video.mp4)
+[Demonstration Video](Demonstration Video.mp4)
